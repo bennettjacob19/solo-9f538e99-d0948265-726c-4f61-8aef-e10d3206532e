@@ -16,6 +16,12 @@ services:
     command: ["uvicorn", "app.loadgen.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "8000:8000"
+    environment:
+      # 归档明细落盘目录（容器内），与下方命名卷/绑定挂载对应
+      ARCHIVE_DIR: /data/archives
+    volumes:
+      # 宿主机 ./data/archives 持久化归档 JSON 数组；归档成功后容器内释放逐条内存记录
+      - ./data/archives:/data/archives
     depends_on:
       target:
         condition: service_healthy

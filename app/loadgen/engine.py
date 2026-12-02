@@ -16,6 +16,7 @@ from statistics import fmean
 
 import httpx
 
+from .archive import ArchiveState, archive_store
 from .schemas import OnFullPolicy, RunConfig
 
 
@@ -145,6 +146,11 @@ class Run:
         self.scheduler_done = False
         self.records: list[RequestRecord] = []
         self._start_mono = 0.0
+        # 归档状态：pending -> archiving -> archived / failed
+        self.archive = ArchiveState(directory=str(archive_store.root))
+        self._archive_lock = asyncio.Lock()
+        # 结束瞬间冻结的汇总：归档释放 records 后汇总仍可照常查询
+        self._final_summary: dict | None = None
         # 硬超时兜底：防止目标永不响应导致名额永不归还
         self.hard_timeout = config.http_timeout_seconds or max(
             30.0, 4.0 * config.response_timeout_seconds
@@ -157,6 +163,22 @@ class Run:
             ),
         )
         self._task: asyncio.Task | None = None
+        self._archive_task: asyncio.Task | None = None
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._run())
+
+    def start_archive(self) -> asyncio.Task:
+        """供 retry 接口后台触发归档；在 Run 上持有任务引用防止被提前回收。"""
+        task = asyncio.create_task(self.archive_now())
+        self._archive_task = task
+
+        def _clear(done: asyncio.Task) -> None:
+            if self._archive_task is done:
+                self._archive_task = None
+
+        task.add_done_callback(_clear)
+        return task
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
@@ -190,12 +212,54 @@ class Run:
                     rec.status = "missed"
         finally:
             self.scheduler_done = True
-        # 等所有已发请求彻底结束（含超时后仍在进行的 HTTP 调用）
+        # 等所有已发请求彻底结束（含超时后仍在进行的 HTTP 调用），
+        # 此时迟到结果已全部写进记录，才允许发布归档
         if in_flight:
             await asyncio.gather(*in_flight, return_exceptions=True)
         self.finished_at = _utcnow()
         self.state = "finished"
+        # 先冻结汇总，再转存明细；归档成功后会释放 self.records
+        self._final_summary = self.summary()
         await self._client.aclose()
+        await self.archive_now()
+
+    async def archive_now(self) -> ArchiveState:
+        """把逐条明细流式转存到本地磁盘并原子发布。
+
+        - 成功：写入归档文件、校验信息入状态，随后释放常驻的 ``records``；
+        - 失败：标记 ``failed`` 并保留全部记录，``/requests`` 仍返回完整明细，
+          可通过 ``POST /runs/{id}/archive/retry`` 重试。
+        磁盘写盘在线程中进行，不阻塞事件循环，不影响其他轮次调度。
+        """
+        async with self._archive_lock:
+            st = self.archive
+            if st.status == "archived":
+                return st
+            st.status = "archiving"
+            st.started_at = _utcnow().isoformat()
+            st.error = None
+            st.attempts += 1
+            try:
+                info = await archive_store.archive(self.id, self.records)
+            except Exception as exc:  # 目录不可建/只读/磁盘满等：保留内存明细
+                st.status = "failed"
+                st.detail_source = "memory"
+                st.error = f"{type(exc).__name__}: {exc}"
+                return st
+            # 发布成功：汇总已在结束时冻结；这里补齐归档元数据后释放逐条记录
+            self._final_summary = self.summary()
+            st.status = "archived"
+            st.detail_source = "archive_file"
+            st.directory = str(archive_store.root)
+            st.path = str(info.path)
+            st.filename = info.filename
+            st.record_count = info.record_count
+            st.bytes = info.bytes
+            st.sha256 = info.sha256
+            st.archived_at = _utcnow().isoformat()
+            st.error = None
+            self.records = []
+            return st
 
     async def _take_slot(self, rec: RequestRecord) -> bool:
         """到点抢名额：有空位就发；满了按策略跳过或在本间隔内等空位。"""
@@ -305,5 +369,10 @@ class Run:
 
     def report(self) -> dict:
         rep = self.brief()
-        rep["summary"] = self.summary()
+        rep["summary"] = (
+            self._final_summary if self._final_summary is not None else self.summary()
+        )
+        rep["archive"] = self.archive.to_dict()
+        # 归档成功释放记录后该值为 0；转存中/失败/运行中等于计划条数
+        rep["records_in_memory"] = len(self.records)
         return rep

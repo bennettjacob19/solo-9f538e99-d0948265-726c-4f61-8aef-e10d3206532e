@@ -72,6 +72,17 @@ class RunConfig(BaseModel):
                         "on_full": "wait",
                     },
                 },
+                {
+                    "summary": "迟到响应 + 明细归档（1200ms 时延、时限 0.3s）",
+                    "value": {
+                        "target_url": "http://target:8001/echo?delay_ms=1200",
+                        "rate": 10,
+                        "duration_seconds": 2,
+                        "max_in_flight": 3,
+                        "response_timeout_seconds": 0.3,
+                        "on_full": "skip",
+                    },
+                },
             ]
         }
     }

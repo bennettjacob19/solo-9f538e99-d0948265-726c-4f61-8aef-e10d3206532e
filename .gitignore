@@ -1,3 +1,4 @@
 .pydeps/
 __pycache__/
 *.pyc
+data/
