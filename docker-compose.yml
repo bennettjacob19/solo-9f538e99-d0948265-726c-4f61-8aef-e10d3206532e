@@ -1,0 +1,22 @@
+services:
+  target:
+    build: .
+    command: ["uvicorn", "app.target.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  loadgen:
+    build: .
+    command: ["uvicorn", "app.loadgen.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      target:
+        condition: service_healthy
+    restart: unless-stopped

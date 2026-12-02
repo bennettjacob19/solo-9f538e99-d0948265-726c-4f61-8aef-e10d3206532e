@@ -1,0 +1,6 @@
+.git
+.gitignore
+.pydeps
+__pycache__
+*.pyc
+README.md
